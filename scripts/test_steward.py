@@ -107,6 +107,18 @@ class Sweep(unittest.TestCase):
         self.assertEqual(rep["pull_requests"][0]["failed"], ["test"])
         self.assertEqual([a["do"] for a in acts], ["rerun", "restart-checks", "fix", "rebase", "land", "resume"])
 
+    def test_a_long_check_has_its_own_running_limit(self):
+        # wyset's migrate takes about two hours when healthy: at 120 minutes it is still running, not hung
+        fake = FakeGitHub(pulls=[pr(1, "a"), pr(2, "b")],
+                          checks={"a": [run(11, "migrate", status="in_progress", conclusion=None,
+                                            started="2026-11-15T19:00:00Z")],
+                                  "b": [run(21, "test", status="in_progress", conclusion=None,
+                                            started="2026-11-15T19:00:00Z")]},
+                          jobs={11: {"id": 11, "run_id": 1, "run_attempt": 1},
+                                21: {"id": 21, "run_id": 2, "run_attempt": 1}})
+        rep, _ = self.sweep(fake)
+        self.assertEqual(self.states(rep), {1: "pending", 2: "stalled"})
+
     def test_broken_runner_is_found_and_needs_a_person(self):
         bad = [({"id": 100 + i, "name": "CI"}, [job(200 + i, "mini-2", "failure", step="Checkout"),
                                                  job(300 + i, "hph-ci-%d" % i)]) for i in range(3)]

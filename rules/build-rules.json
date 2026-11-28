@@ -22,6 +22,10 @@
     "quiet_minutes": 30,
     "check_queued_minutes": 30,
     "check_running_minutes": 90,
+    "check_running_minutes_by_check": {
+      "migrate": 200
+    },
+    "check_running_by_check_why": "Jobs that take longer than check_running_minutes when healthy. SConsInc/wyset's migrate (the full suite on main) takes about 2 h 05 m; at 90 it was cancelled as hung on every run on 28 Nov 2026 (wyset#460), so main could not go green.",
     "broken_runner_failures": 3,
     "main_red_hours": 2
   },
