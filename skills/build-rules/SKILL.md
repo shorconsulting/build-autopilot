@@ -58,7 +58,10 @@ missing credential or token), billing, or a fix that would delete data, a runner
 rulesets or secrets, or reboot a physical server.
 
 The limits are in `stall`. A check queued over `check_queued_minutes` or running over `check_running_minutes` is
-stalled: cancel and re-run it. A lane with no commit, push, heartbeat or check progress for `quiet_minutes` is
+stalled: cancel and re-run it. A check named in `check_running_minutes_by_check` is long when healthy and has that
+limit instead. Before cancelling a running check by hand, look at its steps: one that moved to a new step within the
+limit is not hung, and a full suite running on the default branch is cancelled only when one step has run past the
+limit (cancelling it costs main its whole run). A lane with no commit, push, heartbeat or check progress for `quiet_minutes` is
 stalled: in fast-builder the conductor frees it and a listener restarts it from its handoff; outside it, the steward
 sweep picks its work up (rule 5).
 

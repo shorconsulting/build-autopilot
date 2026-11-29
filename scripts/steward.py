@@ -106,6 +106,13 @@ def job_id(run):
     return run.get("id") if "/actions/" in (run.get("details_url") or "") else None
 
 
+def running_limit(stall, name):
+    """Minutes a check may run before it counts as hung. A job that is long when healthy (wyset's `migrate` takes about
+    two hours) has its own limit in `stall.check_running_minutes_by_check`, so it is not cancelled every time."""
+    by = stall.get("check_running_minutes_by_check") or {}
+    return by.get(name or "", stall["check_running_minutes"])
+
+
 class Sweeper:
     def __init__(self, rules, now=None, lite=False):
         self.rules = rules
@@ -159,7 +166,7 @@ class Sweeper:
             if r.get("status") != "completed":
                 started = parse_time(r.get("started_at"))
                 age_min = (self.now - started).total_seconds() / 60 if started else None
-                limit = stall["check_queued_minutes"] if r.get("status") == "queued" else stall["check_running_minutes"]
+                limit = stall["check_queued_minutes"] if r.get("status") == "queued" else running_limit(stall, r.get("name"))
                 if age_min is not None and age_min > limit:
                     entry = {"name": r.get("name"), "status": r.get("status"), "minutes": int(age_min),
                              "job": job_id(r)}
