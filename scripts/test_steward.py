@@ -119,6 +119,19 @@ class Sweep(unittest.TestCase):
         rep, _ = self.sweep(fake)
         self.assertEqual(self.states(rep), {1: "pending", 2: "stalled"})
 
+    def test_an_unreadable_run_does_not_skip_the_repo(self):
+        # 2026-12-04: one run's jobs endpoint answered 502 and every repo's sweep was skipped
+        bad = [({"id": 100 + i, "name": "CI"}, [job(200 + i, "mini-2", "failure", step="Checkout"),
+                                                 job(300 + i, "hph-ci-%d" % i)]) for i in range(3)]
+        fake = FakeGitHub(pulls=[pr(1, "a")], checks={"a": [run(11, "test")]}, runs=bad)
+
+        def flaky(path):
+            if path.startswith("repos/%s/actions/runs/101/jobs" % REPO):
+                raise steward.GhError("gh: Server Error (HTTP 502)")
+            return fake(path)
+        rep, _ = self.sweep(flaky)
+        self.assertEqual(self.states(rep), {1: "green"})
+
     def test_broken_runner_is_found_and_needs_a_person(self):
         bad = [({"id": 100 + i, "name": "CI"}, [job(200 + i, "mini-2", "failure", step="Checkout"),
                                                  job(300 + i, "hph-ci-%d" % i)]) for i in range(3)]
@@ -265,6 +278,31 @@ class Improvements(unittest.TestCase):
                 steward.append_history(h(open_prs=i), tmp)
             self.assertEqual([x["open_prs"] for x in steward.read_history(REPO, tmp)], [0, 1, 2])
             self.assertEqual(steward.read_history("other/repo", tmp), [])
+
+
+class GhRetry(unittest.TestCase):
+    def res(self, code, err=""):
+        return subprocess.CompletedProcess([], code, stdout="{}" if code == 0 else "", stderr=err)
+
+    def test_a_server_error_is_retried(self):
+        with mock.patch.object(steward.subprocess, "run",
+                               side_effect=[self.res(1, "gh: Server Error (HTTP 502)"), self.res(0)]) as sp, \
+                mock.patch.object(steward.time, "sleep"):
+            self.assertEqual(steward.gh(["api", "x"]), "{}")
+        self.assertEqual(sp.call_count, 2)
+
+    def test_a_client_error_is_not_retried(self):
+        with mock.patch.object(steward.subprocess, "run", return_value=self.res(1, "gh: Not Found (HTTP 404)")) as sp:
+            with self.assertRaises(steward.GhError):
+                steward.gh(["api", "x"])
+        self.assertEqual(sp.call_count, 1)
+
+    def test_a_server_error_that_persists_still_raises(self):
+        with mock.patch.object(steward.subprocess, "run", return_value=self.res(1, "gh: Server Error (HTTP 502)")) as sp, \
+                mock.patch.object(steward.time, "sleep"):
+            with self.assertRaises(steward.GhError):
+                steward.gh(["api", "x"])
+        self.assertEqual(sp.call_count, 3)
 
 
 class Cli(unittest.TestCase):

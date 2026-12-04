@@ -49,16 +49,27 @@ class GhError(RuntimeError):
     pass
 
 
-def gh(args):
-    """Run `gh <args>`; the only function that touches the network (tests replace it)."""
-    try:
-        res = subprocess.run(["gh"] + list(args), capture_output=True, text=True, timeout=120)
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-        raise GhError(str(exc))
-    if res.returncode != 0:
+SERVER_ERROR = re.compile(r"\(HTTP 5\d\d\)")
+
+
+def gh(args, retries=2):
+    """Run `gh <args>`; the only function that touches the network (tests replace it).
+
+    A GitHub 5xx is retried (twice, after 2 and 4 seconds): on 2026-12-04 a run's jobs endpoint answered 502 for a
+    few minutes and every repo's sweep was skipped on that one call."""
+    for attempt in range(retries + 1):
+        try:
+            res = subprocess.run(["gh"] + list(args), capture_output=True, text=True, timeout=120)
+        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+            raise GhError(str(exc))
+        if res.returncode == 0:
+            return res.stdout
         err = (res.stderr or res.stdout or "gh failed").strip().splitlines()
-        raise GhError(err[-1] if err else "gh failed")
-    return res.stdout
+        msg = err[-1] if err else "gh failed"
+        if attempt < retries and SERVER_ERROR.search(msg):
+            time.sleep(2 * (attempt + 1))
+            continue
+        raise GhError(msg)
 
 
 def api(path):
@@ -223,7 +234,11 @@ class Sweeper:
     def runners(self, repo):
         """Self-hosted runners failing at checkout/setup with no successes, from recent runs and the PR jobs read."""
         for run in self.recent_runs(repo):
-            for job in (api("repos/%s/actions/runs/%s/jobs?per_page=100" % (repo, run["id"])) or {}).get("jobs", []):
+            try:
+                jobs = (api("repos/%s/actions/runs/%s/jobs?per_page=100" % (repo, run["id"])) or {}).get("jobs", [])
+            except GhError:
+                continue  # one unreadable run must not skip the whole repo; the runner tally just has one run less
+            for job in jobs:
                 self.jobs.setdefault(job.get("id"), job)
         per = {}
         for job in self.jobs.values():
