@@ -254,7 +254,9 @@ def run_agent(cmd, prompt, cwd, timeout_s, tools):
     if tools and "--allowedTools" not in argv and os.path.basename(argv[0]) == "claude":
         argv += ["--allowedTools", tools]
     try:
-        r = subprocess.run(argv + [prompt], cwd=cwd, capture_output=True, text=True, timeout=timeout_s)
+        # `--` ends the options: claude's --allowedTools takes a list and would swallow the prompt as one more tool
+        # name, leaving no prompt ("Input must be provided ...", Dec 17 2026).
+        r = subprocess.run(argv + ["--", prompt], cwd=cwd, capture_output=True, text=True, timeout=timeout_s)
         return r.returncode, (r.stdout or "") + (r.stderr or "")
     except subprocess.TimeoutExpired as exc:
         return 124, ((exc.stdout or b"").decode("utf-8", "replace") if isinstance(exc.stdout, bytes)
@@ -313,6 +315,14 @@ def main(argv=None):
                 print("stop: the agent is out of usage (%s); this round does not count" % text.strip()[-160:])
                 write_state(a.state, state)
                 return 0
+            if not said and code not in (0, 124):
+                # The agent never got to the PR (bad arguments, not signed in, CLI missing): no round spent, but
+                # the same head waits retry_same_head_hours so a broken setup does not spin.
+                st.update(head=pr.get("head"), last_at=iso(now))
+                print("  -> the agent did not run (exit %d): %s; not counted as a round"
+                      % (code, text.strip().splitlines()[-1][:200] if text.strip() else "no output"))
+                write_state(a.state, state)
+                continue
             st.update(head=pr.get("head"), last_at=iso(now), rounds=(st.get("rounds") or 0) + 1,
                       escalated=False)
             st["notes"] = ((st.get("notes") or []) + ["round %d: %s" % (st["rounds"], said or "exit %d" % code)])[-5:]

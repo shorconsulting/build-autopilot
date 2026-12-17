@@ -106,6 +106,19 @@ class Main(unittest.TestCase):
         self.assertIn("merged main", st["o/r#2"]["notes"][0])
         self.assertIn("repair o/r#2", out)
 
+    def test_the_prompt_follows_a_double_dash_so_allowed_tools_cannot_swallow_it(self):
+        calls, _, _ = self.run_main(report(p(1, "red", "code")), "REPAIR: fixed\n")
+        agent = next(c for c in calls if c[0] == "claude")
+        self.assertEqual(agent[-2], "--")
+        self.assertLess(agent.index("--allowedTools"), agent.index("--"))
+
+    def test_an_agent_that_never_ran_spends_no_round(self):
+        _, out, st = self.run_main(report(p(1, "red", "code")),
+                                   "Error: Input must be provided either through stdin or as a prompt argument", code=1)
+        self.assertNotIn("rounds", st["o/r#1"])
+        self.assertEqual(st["o/r#1"]["last_at"], "2026-12-17T03:00:00Z")
+        self.assertIn("not counted as a round", out)
+
     def test_usage_limit_does_not_count_and_stops(self):
         calls, out, st = self.run_main(report(p(1, "red", "code")), "Claude usage limit reached; resets at 5pm")
         self.assertIn("does not count", out)
