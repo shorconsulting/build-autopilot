@@ -53,6 +53,8 @@ class FakeGitHub:
             if "state=closed" in path:
                 return self.closed
             return self.pulls if path.endswith("&page=1") else []
+        if base.startswith("repos/%s/pulls/" % REPO) and base.endswith("/reviews"):
+            return getattr(self, "reviews", {}).get(int(base.split("/")[-2]), [])
         if base.startswith("repos/%s/pulls/" % REPO):
             n = int(base.rsplit("/", 1)[1])
             return {"mergeable_state": self.mergeable.get(n, "clean")}
@@ -235,6 +237,84 @@ def h(**kw):
             "median_hours_to_merge": None}
     base.update(kw)
     return base
+
+
+class StuckStates(unittest.TestCase):
+    """Dec 2026: the states and causes that let stuck PRs be repaired instead of read as pending or plain red."""
+
+    def sweep(self, fake):
+        rules = steward.load_rules()
+        with mock.patch.object(steward, "api", fake):
+            rep = steward.Sweeper(rules, now=NOW).sweep_repo(REPO)
+        return rep, steward.actions_for(rep, rules)
+
+    def by_n(self, rep):
+        return {p["number"]: p for p in rep["pull_requests"]}
+
+    def test_held_and_armed_blocked_are_not_pending_and_behind_is_not_stuck(self):
+        fake = FakeGitHub(pulls=[pr(1, "a", labels=["parked"], auto=True), pr(2, "b", auto=True),
+                                 pr(3, "c", auto=True), pr(4, "d")],
+                          checks={k: [run(i, "test")] for i, k in enumerate("abcd")},
+                          mergeable={2: "blocked", 3: "behind", 4: "behind"})
+        rep, acts = self.sweep(fake)
+        self.assertEqual({n: p["state"] for n, p in self.by_n(rep).items()},
+                         {1: "held", 2: "armed-blocked", 3: "pending", 4: "green"})
+        self.assertEqual([(a["do"], a["pr"]) for a in acts], [("unhold", 1), ("unblock", 2), ("land", 4)])
+
+    def test_red_only_on_mains_red_checks_is_retested_not_fixed(self):
+        main_runs = [{"name": "CI", "conclusion": "failure", "created_at": "2026-11-15T20:00:00Z", "head_sha": "m"}]
+        fake = FakeGitHub(pulls=[pr(1, "a"), pr(2, "b")],
+                          checks={"m": [run(1, "typecheck", conclusion="failure")],
+                                  "a": [run(11, "typecheck", conclusion="failure")],
+                                  "b": [run(21, "typecheck", conclusion="failure"), run(22, "test", conclusion="failure")]},
+                          jobs={11: dict(job(11, "r", "failure", step="Run tests"), run_id=111, run_attempt=1),
+                                21: job(21, "r", "failure", step="Run tests"),
+                                22: job(22, "r", "failure", step="Run tests")},
+                          main_runs=main_runs)
+        rep, acts = self.sweep(fake)
+        prs = self.by_n(rep)
+        self.assertEqual(rep["main"]["failed_checks"], ["typecheck"])
+        self.assertEqual((prs[1]["cause"], prs[2]["cause"]), ("main-shared", "code"))
+        self.assertEqual(prs[1]["failed_runs"], [{"name": "typecheck", "run_id": 111, "attempt": 1}])
+        self.assertIn(("retest-after-main", 1), [(a["do"], a.get("pr")) for a in acts])
+        self.assertIn(("fix", 2), [(a["do"], a.get("pr")) for a in acts])
+
+    def test_causes_from_the_failing_check(self):
+        fake = FakeGitHub(pulls=[pr(1, "a"), pr(2, "b"), pr(3, "c", head="dependabot/github_actions/x"), pr(4, "d")],
+                          checks={"a": [run(1, "static (Migration order)", conclusion="failure")],
+                                  "b": [run(2, "lint", conclusion="failure")], "c": [run(3, "test")],
+                                  "d": [run(4, "test")]},
+                          jobs={1: job(1, "r", "failure", step="Run gate"), 2: job(2, "r", "failure", step="Lint")},
+                          mergeable={4: "dirty"})
+        rep, acts = self.sweep(fake)
+        self.assertEqual({n: p["cause"] for n, p in self.by_n(rep).items()},
+                         {1: "migration-order", 2: "lint-gate", 3: "workflow-permission", 4: "conflict"})
+        esc = [a for a in acts if a["do"] == "escalate"]
+        self.assertEqual([a["pr"] for a in esc], [3])
+        self.assertTrue(esc[0]["needs_person"])
+
+    def test_verdict_on_head_read_only_for_labelled_prs(self):
+        fake = FakeGitHub(pulls=[pr(1, "a", labels=["parked", "needs-review"]), pr(2, "b")],
+                          checks={"a": [run(1, "test")], "b": [run(2, "test")]})
+        fake.reviews = {1: [{"state": "COMMENTED", "body": "VERDICT: CHANGES\n1. x", "commit_id": "old",
+                             "submitted_at": "2026-11-15T10:00:00Z"},
+                            {"state": "COMMENTED", "body": "VERDICT: CLEAN", "commit_id": "a",
+                             "submitted_at": "2026-11-15T12:00:00Z"}]}
+        rep, _ = self.sweep(fake)
+        prs = self.by_n(rep)
+        self.assertEqual(prs[1]["reviews"], {"any_on_head": True, "verdict": "clean", "verdict_on_head": True})
+        self.assertIsNone(prs[2]["reviews"])
+        self.assertEqual([c for c in fake.calls if c.endswith("/reviews?per_page=100")],
+                         ["repos/%s/pulls/1/reviews?per_page=100" % REPO])
+
+    def test_a_later_changes_verdict_holds_even_after_a_clean_one(self):
+        fake = FakeGitHub(pulls=[pr(1, "a", labels=["parked"])], checks={"a": [run(1, "test")]})
+        fake.reviews = {1: [{"state": "COMMENTED", "body": "VERDICT: CLEAN", "commit_id": "a",
+                             "submitted_at": "2026-11-15T10:00:00Z"},
+                            {"state": "DISMISSED", "body": "VERDICT: CHANGES\nCONFIRMED: y", "commit_id": "a",
+                             "submitted_at": "2026-11-15T11:00:00Z"}]}
+        rep, _ = self.sweep(fake)
+        self.assertEqual(rep["pull_requests"][0]["reviews"]["verdict"], "changes")
 
 
 class Improvements(unittest.TestCase):
