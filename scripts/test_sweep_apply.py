@@ -90,17 +90,21 @@ class SweepCarriesRunIds(unittest.TestCase):
 
 
 class Lite(unittest.TestCase):
-    def test_lite_reads_only_recent_prs_and_skips_the_scans(self):
+    def test_lite_reads_the_newest_and_the_longest_untouched_prs_and_skips_the_scans(self):
+        # Half the cap goes to the PRs touched last, half to those untouched longest: the stuck ones.
         pulls = [pr(i, "s%d" % i, updated="2026-11-15T%02d:00:00Z" % i) for i in range(1, 6)]
-        fake = FakeGitHub(pulls=pulls, checks={})
+        fake = FakeGitHub(pulls=pulls, checks={"s5": [run(51, "test", status="in_progress", conclusion=None,
+                                                          started="2026-11-15T20:50:00Z")]})
         rules = steward.load_rules()
         rules["steward"]["max_prs_classified"] = 2
         with mock.patch.object(steward, "api", fake):
             rep = steward.Sweeper(rules, now=NOW, lite=True).sweep_repo(REPO)
-        self.assertEqual([p["number"] for p in rep["pull_requests"]], [5, 4])
+        self.assertEqual([p["number"] for p in rep["pull_requests"]], [5, 1])
         expensive = [c for c in fake.calls if "event=push" not in c and (
-            "/pulls/" in c or "/jobs" in c or "state=closed" in c or "status=completed" in c)]
+            "/jobs" in c or "state=closed" in c or "status=completed" in c)]
         self.assertEqual(expensive, [])
+        # mergeable_state is read only for the PR whose checks are settled (#1), not the one still running (#5)
+        self.assertEqual([c for c in fake.calls if "/pulls/" in c], ["repos/%s/pulls/1" % REPO])
 
     def test_sweep_steps_aside_when_the_hour_is_nearly_spent(self):
         import argparse
@@ -147,6 +151,63 @@ class HoldParked(unittest.TestCase):
         f.close()
         steps = sa.plan(rep, 3, 20, sa.load_hold([f.name, "/nonexistent.json"]))
         self.assertEqual([s[1][-1] for s in steps], ["repos/SConsInc/ranch-rides/actions/runs/8/rerun-failed-jobs"])
+
+
+LABELS = {"hold": ["parked"], "review_request": "needs-review", "never_lift": {"needs-human", "do-not-merge"}}
+
+
+def rp(n, state, head="h", cause=None, failed_runs=(), labels=(), reviews=None):
+    return {"number": n, "state": state, "head": head, "cause": cause, "failed_runs": list(failed_runs),
+            "labels": list(labels), "reviews": reviews, "infra_runs": [], "stalled": []}
+
+
+def rep_main(main, *prs):
+    return {"repos": [{"repo": "o/r", "main": {"state": main}, "pull_requests": list(prs)}]}
+
+
+class Retest(unittest.TestCase):
+    def test_remembers_main_shared_reds_and_reruns_once_main_is_green(self):
+        fr = [{"name": "typecheck", "run_id": 5, "attempt": 1}]
+        acts, st = sweep_apply.retest_plan(rep_main("red", rp(1, "red", cause="main-shared", failed_runs=fr)), {})
+        self.assertEqual(acts, [])
+        self.assertEqual(st, {"o/r#1": {"head": "h", "runs": [5]}})
+        # main still red: kept, nothing re-run
+        acts, st2 = sweep_apply.retest_plan(rep_main("red", rp(1, "red", cause="main-shared", failed_runs=fr)), st)
+        self.assertEqual((acts, st2), ([], st))
+        # main green, PR still red on the same head: re-run once, then forgotten
+        acts, st3 = sweep_apply.retest_plan(rep_main("green", rp(1, "red", cause="code", failed_runs=fr)), st)
+        self.assertEqual([a[1][-1] for a in acts], ["repos/o/r/actions/runs/5/rerun-failed-jobs"])
+        self.assertEqual(st3, {})
+
+    def test_a_new_head_or_a_green_pr_owes_nothing(self):
+        st = {"o/r#1": {"head": "h", "runs": [5]}, "o/r#2": {"head": "h", "runs": [6]}}
+        acts, new = sweep_apply.retest_plan(rep_main("green", rp(1, "red", head="h2", cause="code",
+                                                                  failed_runs=[{"name": "t", "run_id": 9}]),
+                                                     rp(2, "green")), st)
+        self.assertEqual((acts, new), ([], {}))
+
+
+class Labels(unittest.TestCase):
+    def test_lifts_parked_only_on_a_clean_verdict_on_the_head(self):
+        clean = {"any_on_head": True, "verdict": "clean", "verdict_on_head": True}
+        old = {"any_on_head": False, "verdict": "clean", "verdict_on_head": False}
+        changes = {"any_on_head": True, "verdict": "changes", "verdict_on_head": True}
+        acts = sweep_apply.label_plan(rep_main("green", rp(1, "held", labels=["parked", "needs-review"], reviews=clean),
+                                               rp(2, "held", labels=["parked"], reviews=old),
+                                               rp(3, "held", labels=["parked"], reviews=changes),
+                                               rp(4, "red", labels=["parked"], reviews=clean)), LABELS)
+        self.assertEqual([(k, a[-1]) for k, a, _ in acts],
+                         [("unhold", "repos/o/r/issues/1/labels/parked"),
+                          ("unrequest", "repos/o/r/issues/1/labels/needs-review")])
+        self.assertTrue(all(a[1][3] == "DELETE" for a in acts))
+
+    def test_takes_needs_review_off_a_reviewed_head_but_never_touches_a_persons_label(self):
+        on_head = {"any_on_head": True, "verdict": "changes", "verdict_on_head": True}
+        acts = sweep_apply.label_plan(rep_main("green", rp(1, "red", labels=["needs-review"], reviews=on_head),
+                                               rp(2, "held", labels=["parked", "needs-human"],
+                                                  reviews={"any_on_head": True, "verdict": "clean",
+                                                           "verdict_on_head": True})), LABELS)
+        self.assertEqual([(k, a[-1]) for k, a, _ in acts], [("unrequest", "repos/o/r/issues/1/labels/needs-review")])
 
 
 if __name__ == "__main__":

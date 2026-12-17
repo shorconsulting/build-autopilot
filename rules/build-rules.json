@@ -79,10 +79,13 @@
       "headroom_mem_pct": 75,
       "cooldown_minutes": 20,
       "min_slots": 2,
-  "pause_on": ["swap", "memory"],
-  "pause_on_note": "What makes a box hot enough to pause an idle slot: any of load, memory, swap. Swap (2026-11-20, David): a box swapping is slower for every job, while a box at 2x load on CPU work finishes about as many jobs an hour, so load alone no longer pauses or blocks a resume.",
-  "red_swap_pages_per_s": 100,
-  "calm_swap_pages_per_s": 1,
+      "pause_on": [
+        "swap",
+        "memory"
+      ],
+      "pause_on_note": "What makes a box hot enough to pause an idle slot: any of load, memory, swap. Swap (2026-11-20, David): a box swapping is slower for every job, while a box at 2x load on CPU work finishes about as many jobs an hour, so load alone no longer pauses or blocks a resume.",
+      "red_swap_pages_per_s": 100,
+      "calm_swap_pages_per_s": 1,
       "paused_report_hours": 12,
       "max_slots": {},
       "max_slots_note": "Ceiling of online runner slots per box for add-slot, e.g. {\"hph-ci\": 16, \"colima\": 8}. A box with no entry never grows.",
@@ -102,5 +105,36 @@
       }
     },
     "backed_up_note": "backed_up_jobs counts queued jobs in the whole queue; sampled job counts are scaled up to it"
+  },
+  "repair": {
+    "why": "Repair rounds run from a system timer (launchd on a Mac, systemd on a Linux box), never from a Claude account's scheduled task: accounts rotate, the timer and the CLI login on that machine stay. repair-cron.sh sweeps, applies the mechanical fixes (sweep_apply.py) and then starts at most max_per_pass headless repair sessions (repair_loop.py), one PR each.",
+    "every_minutes": 20,
+    "max_per_pass": 1,
+    "max_rounds_per_pr": 5,
+    "retry_same_head_hours": 6,
+    "session_timeout_minutes": 60,
+    "escalate_label": "needs-human",
+    "labels": {
+      "hold": [
+        "parked"
+      ],
+      "review_request": "needs-review",
+      "clean_marker": "VERDICT: CLEAN",
+      "changes_marker": "VERDICT: CHANGES",
+      "never_lift": [
+        "do-not-merge",
+        "hold",
+        "blocked",
+        "needs-human"
+      ],
+      "why": "hold labels keep a green PR from merging; the timer lifts one only when the PR's latest verdict review is CLEAN and on its current head (the repo's 'later CLEAN review of a newer head'). review_request comes off once any review is posted on the current head, so the next push does not buy another paid review. never_lift labels are a person's and stay."
+    },
+    "base_merge_only_when": [
+      "conflict",
+      "main-fixed-red",
+      "migration-order",
+      "needs-code-from-main"
+    ],
+    "base_merge_why": "A green PR that is only behind its base is done: merging the base in re-runs all of CI and sends the PR to the back of the queue (HPH #10156, #10220, Dec 2026). Merge the base in only for a conflict, a red check main has since fixed, a migration-order failure, or code the PR needs."
   }
 }

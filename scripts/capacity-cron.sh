@@ -232,7 +232,7 @@ if [ "${SWEEP_EVERY_MIN:-0}" -gt 0 ]; then
     # shellcheck disable=SC2086
     if GH_TOKEN="$tok" python3 "$HERE/steward.py" sweep $args --out "$out" \
         --history-dir "$STATE/steward-history" --lite --max-prs "$SWEEP_MAX_PRS" --min-rate "$SWEEP_MIN_RATE"; then
-      GH_TOKEN="$tok" python3 "$HERE/sweep_apply.py" "$out" $dry --hold "$STATE/admit-$owner.json" \
+      GH_TOKEN="$tok" python3 "$HERE/sweep_apply.py" "$out" $dry --no-labels --hold "$STATE/admit-$owner.json" \
         || echo "$owner: some re-runs or cancels failed (see above)"
     else
       echo "$owner: sweep failed"

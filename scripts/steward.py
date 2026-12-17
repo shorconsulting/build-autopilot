@@ -13,10 +13,15 @@ What a sweep finds, per repo:
   - broken runners: a self-hosted runner whose jobs fail at checkout or setup again and again, with none passing;
   - every open pull request, sorted into one state:
         red-infra   failed only at checkout / setup / cancelled: re-run it, don't fix code
-        red         a real check failed: hand it back to its lane (or the fixer lane) to fix
+        red         a real check failed: hand it back to its lane (or the fixer lane, or a repair round) to fix;
+                    each red or conflicting PR also gets a `cause` (main-shared, migration-order, lint-gate,
+                    revert-test-count, workflow-permission, conflict, code) that picks the repair
         stalled     a check queued or running far past normal: cancel and re-run
-        conflict    can't merge into its base: rebase it
+        conflict    can't merge into its base: merge the base in and resolve it
+        held        green, but a hold label (`parked`) keeps it from merging: lift it once a CLEAN review is on its head
+        armed-blocked  green with auto-merge on, yet GitHub says it is blocked (a required check or review never came)
         green       every check passed but it is still open with nothing set to merge it
+                    (a green PR that is only BEHIND its base is not stuck: it is never updated just to be current)
         pending     checks still running normally
         draft       a draft nobody has touched for `idle_hours`
         stacked     based on another open pull request's branch (lands after its base)
@@ -186,8 +191,14 @@ class Sweeper:
                     entry.update(run_id=j.get("run_id"), attempt=j.get("run_attempt"))
                     out["infra"].append(entry)
                 elif r.get("conclusion") != "cancelled":
+                    if classify and entry["job"]:  # is_infra already read the job: its run is free to record
+                        j = self.job(repo, entry["job"])
+                        entry.update(run_id=j.get("run_id"), attempt=j.get("run_attempt"))
                     out["failed"].append(entry)
         return out
+
+    def hold_labels(self):
+        return set(self.rules.get("repair", {}).get("labels", {}).get("hold") or ())
 
     def pr_state(self, pr, chk, open_heads):
         if pr.get("draft"):
@@ -204,9 +215,57 @@ class Sweeper:
             return "conflict"
         if chk["pending"]:
             return "pending"
+        # Every check is done and green from here on. A hold label (`parked`) keeps it from merging whatever its
+        # checks say, and with auto-merge on it would otherwise read as "pending" for ever (Dec 2026: 20 HPH PRs).
+        if self.hold_labels() & {l["name"] for l in pr.get("labels") or []}:
+            return "held"
         if pr.get("auto_merge"):
-            return "pending"  # green with auto-merge on: GitHub lands it
+            # GitHub lands it, unless something it waits on never comes (a required check that never ran, a
+            # review rule). "behind" is NOT that: a green PR merely behind its base is done, never updated.
+            return "armed-blocked" if pr.get("mergeable_state") == "blocked" else "pending"
         return "green"
+
+    def cause(self, pr, state, failed, main_failed):
+        """Why a stuck PR is stuck, so the repair that fits it runs: a mechanical one, a repair round, or a person."""
+        head = (pr.get("head") or {}).get("ref") or ""
+        if head.startswith("dependabot/github_actions"):
+            return "workflow-permission"  # a workflow file change: only an app with the Workflows permission lands it
+        if state == "conflict":
+            return "conflict"
+        if state != "red":
+            return None
+        if failed and main_failed and set(failed) <= main_failed:
+            return "main-shared"  # the same checks are red on main: retest once main is green, change nothing
+        text = " ".join(failed).lower()
+        if "migration" in text:
+            return "migration-order"
+        if re.search(r"test.?count|tests? floor", text) and (pr.get("title") or "").startswith("Revert"):
+            return "revert-test-count"
+        if re.search(r"lint|tenancy|hex|style|format", text):
+            return "lint-gate"
+        return "code"
+
+    def reviews_on_head(self, repo, number, head_sha):
+        """The verdict that holds the PR now: its latest review with a verdict, and whether any review is on its head.
+        Read only for PRs carrying a hold or review-request label (a few calls a sweep)."""
+        labels = self.rules.get("repair", {}).get("labels", {})
+        clean, changes = labels.get("clean_marker") or "VERDICT: CLEAN", labels.get("changes_marker") or "VERDICT: CHANGES"
+        try:
+            reviews = api("repos/%s/pulls/%s/reviews?per_page=100" % (repo, number)) or []
+        except GhError:
+            return None
+        latest = None
+        # A request-changes that was dismissed reads DISMISSED and stops holding; a body opening with the CHANGES
+        # marker holds in any state (the repo's merge policy), so the body decides before the state does.
+        for r in sorted(reviews, key=lambda r: r.get("submitted_at") or ""):
+            body = (r.get("body") or "").lstrip()
+            if r.get("state") == "CHANGES_REQUESTED" or body.startswith(changes):
+                latest = ("changes", r.get("commit_id"))
+            elif body.startswith(clean):
+                latest = ("clean", r.get("commit_id"))
+        return {"any_on_head": any(r.get("commit_id") == head_sha for r in reviews),
+                "verdict": latest[0] if latest else None,
+                "verdict_on_head": bool(latest and latest[1] == head_sha)}
 
     def recent_runs(self, repo, per_workflow=3):
         """The latest few completed runs of each workflow (one busy workflow must not hide the others)."""
@@ -269,7 +328,8 @@ class Sweeper:
                 if red_since is None or run["created_at"] < red_since:
                     red_since = run["created_at"]
         state = "red" if failed else ("green" if latest else "unknown")
-        return {"branch": branch, "state": state, "failed": failed, "red_since": red_since,
+        sha = next((r.get("head_sha") for r in runs if r.get("head_sha")), None)
+        return {"branch": branch, "state": state, "failed": failed, "red_since": red_since, "sha": sha,
                 "red_hours": hours(self.now, parse_time(red_since))}
 
     def flaky(self, repo):
@@ -324,22 +384,44 @@ class Sweeper:
         prs, counts = [], {}
         # Oldest first: the work that has waited longest is the work most likely to be forgotten.
         order = sorted(pulls, key=lambda p: p["created_at"])
-        if self.lite:  # the PRs being worked on now, and nothing past the cap
-            order = sorted(pulls, key=lambda p: p.get("updated_at") or "", reverse=True)[:cap]
+        if self.lite:
+            # Half the cap for the PRs being worked on now, half for the ones nobody has touched longest: those are
+            # the stuck ones, and reading only the newest dropped exactly them (Dec 2026).
+            by_update = sorted(pulls, key=lambda p: p.get("updated_at") or "", reverse=True)
+            newest = by_update[:(cap + 1) // 2]
+            oldest = [p for p in reversed(by_update) if p not in newest][:cap // 2]
+            order = newest + oldest
+        main = self.main_state(repo, branch)
+        main_failed = set()
+        if main["state"] == "red" and main.get("sha"):
+            main_failed = {f["name"] for f in self.checks(repo, main["sha"], classify=False)["failed"]}
+        review_labels = self.hold_labels() | {self.rules.get("repair", {}).get("labels", {}).get("review_request") or ""}
         for i, p in enumerate(order):
-            detail = api("repos/%s/pulls/%s" % (repo, p["number"])) if i < cap and not self.lite else p
             chk = self.checks(repo, p["head"]["sha"], classify=i < cap)
+            # mergeable_state (conflict, blocked auto-merge) only matters once no check is red, stalled or running,
+            # so the lite sweep reads it only then: one call for each such PR, within the cap.
+            settled = not (chk["failed"] or chk["infra"] or chk["stalled"] or chk["pending"])
+            want_detail = i < cap and (not self.lite or settled)
+            detail = api("repos/%s/pulls/%s" % (repo, p["number"])) if want_detail else p
             state = self.pr_state(dict(p, mergeable_state=(detail or {}).get("mergeable_state")), chk, open_heads)
             idle = hours(self.now, parse_time(p.get("updated_at")))
             if state == "draft" and (idle or 0) < idle_limit:
                 state = "draft-active"
             counts[state] = counts.get(state, 0) + 1
+            labels = [l["name"] for l in p.get("labels") or []]
+            failed = [f["name"] for f in chk["failed"]]
+            entry_reviews = None
+            if i < cap and review_labels & set(labels):
+                entry_reviews = self.reviews_on_head(repo, p["number"], p["head"]["sha"])
             prs.append({"number": p["number"], "title": p.get("title"), "branch": p["head"]["ref"],
-                        "base": p["base"]["ref"], "state": state, "idle_hours": idle,
-                        "labels": [l["name"] for l in p.get("labels") or []],
+                        "head": p["head"]["sha"], "base": p["base"]["ref"], "state": state, "idle_hours": idle,
+                        "author": (p.get("user") or {}).get("login"),
+                        "cause": self.cause(p, state, failed, main_failed), "reviews": entry_reviews,
+                        "failed_runs": [{k: f.get(k) for k in ("name", "run_id", "attempt")} for f in chk["failed"]],
+                        "labels": labels,
                         "lane": next((l["name"][5:] for l in p.get("labels") or [] if l["name"].startswith("lane:")),
                                      None),
-                        "failed": [f["name"] for f in chk["failed"]], "infra": [f["name"] for f in chk["infra"]],
+                        "failed": failed, "infra": [f["name"] for f in chk["infra"]],
                         "infra_runs": [{k: f.get(k) for k in ("name", "run_id", "attempt")} for f in chk["infra"]],
                         "stalled": chk["stalled"], "classified": i < cap})
         try:
@@ -348,7 +430,8 @@ class Sweeper:
             wip = []
         wip_heads = [w["ref"][len("refs/heads/"):] for w in wip]
         leftover = [b for b in wip_heads if b not in open_heads]
-        report = {"repo": repo, "main": self.main_state(repo, branch),
+        main["failed_checks"] = sorted(main_failed)
+        report = {"repo": repo, "main": main,
                   "runners": [] if self.lite else self.runners(repo),
                   "counts": counts, "pull_requests": prs, "leftover_branches": leftover}
         report["health"] = self.health(repo, report)
@@ -439,13 +522,21 @@ def actions_for(report, rules):
                             % (", ".join(main["failed"]) or "checks failed",
                                " for %.0f hours" % main["red_hours"] if main["red_hours"] else "")})
     verbs = {"red-infra": "rerun", "stalled": "restart-checks", "red": "fix", "conflict": "rebase",
-             "green": "land", "draft": "resume"}
-    order = ["red-infra", "stalled", "red", "conflict", "green", "draft"]
+             "held": "unhold", "armed-blocked": "unblock", "green": "land", "draft": "resume"}
+    order = ["red-infra", "stalled", "red", "conflict", "held", "armed-blocked", "green", "draft"]
     for state in order:
         for pr in report["pull_requests"]:
             if pr["state"] == state:
-                acts.append({"do": verbs[state], "repo": repo, "pr": pr["number"], "lane": pr["lane"],
-                             "checks": pr["failed"] or pr["infra"] or [s["name"] for s in pr["stalled"]]})
+                act = {"do": verbs[state], "repo": repo, "pr": pr["number"], "lane": pr["lane"],
+                       "cause": pr.get("cause"),
+                       "checks": pr["failed"] or pr["infra"] or [s["name"] for s in pr["stalled"]]}
+                if pr.get("cause") == "main-shared":
+                    act["do"] = "retest-after-main"  # nothing to change in the PR: re-run once main is green
+                elif pr.get("cause") == "workflow-permission":
+                    act.update(do="escalate", needs_person=True,
+                               why="a workflow-file change: the merging app needs the Workflows permission, which "
+                                   "only an org admin can grant")
+                acts.append(act)
     for b in report["leftover_branches"]:
         acts.append({"do": "resume-branch", "repo": repo, "branch": b})
     # Improvements go right after the repairs: they stop the same red from coming back next hour.
