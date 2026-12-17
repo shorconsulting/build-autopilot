@@ -386,7 +386,15 @@ reroutes, so idle runners with other labels stay idle while a pool queues for ho
      red: <checks>"`, or `$FB reopen --lane <lane> --body ...` if the lane is done; a PR labelled `fb:stuck` goes to
      the fixer lane. Without a lane, start a session for it (Remote Control on the person's computer if that is
      where the repo's builds run, else a cloud session) with the PR, its failing checks and the build rules.
-   - `land`: green and still open. Follow the repo's policy: `pipeline: own` or the GitHub gate land it themselves,
+   - `retest-after-main`: red only on checks that are red on main too. Change nothing and never update its branch:
+     `sweep_apply.py --state` re-runs its failed jobs once main is green. Fix main instead (`fix-main`).
+   - `unhold` (green, held by `parked`) and `unblock` (green, auto-merge on, GitHub says blocked): `sweep_apply.py`
+     lifts the hold label once the latest verdict review is CLEAN on the current head; otherwise find what it waits on
+     (a required check that never ran, a review). Never merge the base in to "refresh" it.
+   - `escalate`: only a person can fix it (cause `workflow-permission`: the merging app needs the Workflows
+     permission). Say so once with the setting to change; the repair timer labels it `repair.escalate_label`.
+   - `land`: green and still open. A green PR that is only behind its base is done: never update it to keep it
+     current (build rule 2; `repair.base_merge_only_when`). Follow the repo's policy: `pipeline: own` or the GitHub gate land it themselves,
      so check why they haven't (a required check that never ran, a hold) and report that; otherwise merge as the
      autopilot-policy skill allows.
    - `improve` (build rule 6): something that keeps coming back. File it once as an issue titled
@@ -400,6 +408,31 @@ reroutes, so idle runners with other labels stay idle while a pool queues for ho
 4. Reply (or `PushNotification` in a scheduled run) with one line per repo: open PRs by state, what was re-run,
    handed back and landed, the improvements started, how the health line moved since the day before (open PRs, red
    PRs, main red hours, median hours to merge), and only the items that need a person. Say nothing more when nothing needs one.
+
+### Repair rounds from a system timer (no Claude schedule)
+
+The steward above runs when some Claude account runs it. Accounts rotate, so the repairs themselves run from a system
+timer on an always-on machine signed in to `gh` (with push access: repairs push to PR branches and edit labels) and
+to an agent CLI. Run once, from a git clone of this repo (not the plugin cache), so each pass can update itself:
+
+```
+REPOS="HPortHealth/app" DRY_RUN=1 bash scripts/install-repair-timer.sh   # first: one dry pass, read the log
+REPOS="HPortHealth/app" bash scripts/install-repair-timer.sh             # then for real (re-run to change settings)
+bash scripts/install-repair-timer.sh --uninstall
+tail -f ~/Library/Logs/build-autopilot-repair.log                         # macOS; Linux: journalctl --user -u build-autopilot-repair
+```
+
+Settings live in `~/.build-autopilot/repair.env` (`REPOS`, `AGENT_CMD`, `MAX_PER_PASS`, `DRY_RUN`, `NO_AI`); limits
+in `repair` in `rules/build-rules.json`. Each pass (`scripts/repair-cron.sh`, one at a time, self-updating from
+origin/main) runs `steward.py sweep`, then `sweep_apply.py --state` (machine re-runs, retest once main is green,
+hold and review-request labels), then `repair_loop.py`: at most `repair.max_per_pass` headless sessions
+(`claude -p --permission-mode acceptEdits` with a fixed tool list by default), one stuck PR each, oldest first,
+each in its own clone under `~/.build-autopilot/repair-clones/`, on the PR's own branch, with the playbook for its
+`cause` and these rules: push to the PR branch only, never force; never merge the base in unless the cause needs it;
+never weaken a gate; close a PR only when its diff is empty after merging the base. A PR is tried at most once per
+head within `repair.retry_same_head_hours`, at most `repair.max_rounds_per_pr` times in all, then escalated once
+(`repair.escalate_label` and a comment). Taking that label off hands it back to the rounds. Round state is in
+`~/.build-autopilot/repair-state.json`. `NO_AI=1` runs only the mechanical steps (for a box with no agent CLI).
 
 ### Keeping a Mac's runners inside its load (no agent)
 

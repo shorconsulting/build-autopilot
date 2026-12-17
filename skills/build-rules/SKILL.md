@@ -38,7 +38,11 @@ work, not the end.
 
 - After you push, wait for the checks (`gh run watch`, or `$FB pr-wait <n> --seconds 540`), never by re-reading the PR
   in a loop. Green and allowed to merge by the policy: land it. Red: read the first error lines and fix it on the
-  same branch. Behind or in conflict: update or rebase it.
+  same branch. In conflict: merge the base in and resolve it. Only BEHIND its base and green: it is done, leave it.
+  Never merge the base in just to keep a PR current (every such merge re-runs all of CI and sends the PR to the back
+  of the queue: HPH #10156 and #10220 were re-merged every hour and never landed, Dec 2026). Merge the base in only
+  for a conflict, a red check the base has since fixed, a migration-order failure (renumber once, when that gate is
+  red), or code the PR needs (`repair.base_merge_only_when`).
 - A failure at checkout, job setup, a download or the runner is the machine's, not the change's: re-run the failed
   jobs (`gh run rerun <id> --failed`), up to `lanes.infra_reruns_per_pr` times, and don't change code for it.
 - After `lanes.max_fix_rounds_per_pr` rounds on one PR without green, hand it on rather than stop: in fast-builder,
@@ -100,6 +104,27 @@ red default branch. The steward then acts on up to `steward.max_resumes_per_swee
 restarts stalled checks, hands red and conflicting PRs back to their lane (the `lane:` label) or the fixer lane,
 lands green ones the policy allows, and resumes drafts and leftover branches. It tells the person only about what
 needs a person.
+
+### Repair rounds run from a system timer, not from a Claude account
+
+Accounts rotate, so nothing that must keep happening may depend on one account's scheduled task. On a machine that
+is always on and signed in to `gh` and an agent CLI (the Mac Mini, or a Linux box), `scripts/install-repair-timer.sh`
+installs a launchd or systemd timer that runs `scripts/repair-cron.sh` every `repair.every_minutes`. Each pass:
+
+- sweeps (`steward.py sweep`), which now reads the PRs untouched longest as well as the newest, reports `held`
+  (green but `parked`) and `armed-blocked` instead of `pending`, and gives every red or conflicting PR a `cause`;
+- applies the mechanical fixes with no AI (`sweep_apply.py`): machine failures re-run; a PR red only on checks that
+  were red on main too is re-run once main is green (never updated, never "fixed"); a hold label comes off a green
+  PR whose latest verdict review is CLEAN on its current head; `needs-review` comes off a head that has its review;
+- starts at most `repair.max_per_pass` headless repair sessions (`repair_loop.py`), one stuck PR each, oldest
+  first, with the playbook for its cause (conflict, migration-order, lint-gate, revert-test-count, armed-blocked,
+  code). A PR touched in the last `stall.quiet_minutes` is left to whoever touched it. After
+  `repair.max_rounds_per_pr` rounds, or at once when only a person can fix it (a workflow-file PR needing the
+  Workflows permission), it gets `repair.escalate_label` and one comment, and the rounds leave it alone until a
+  person takes the label off. A session that hits the agent's usage limit does not count as a round.
+
+Whichever account the CLI is signed in to does the work. The hourly steward and fast-builder's fixer lane still run
+when an account runs them; the timer is the floor that keeps repairs going when none does.
 
 ## 6. CI gets better, not just back to green
 
