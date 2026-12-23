@@ -65,6 +65,8 @@ class FakeGitHub:
         if base == "repos/%s/actions/workflows" % REPO:
             return {"workflows": self.workflows}
         if base == "repos/%s/actions/runs" % REPO:
+            if "head_sha=" in path:
+                return {"workflow_runs": getattr(self, "head_runs", [])}
             if "event=push" in path:
                 return {"workflow_runs": self.main_runs}
             return {"workflow_runs": [r for r, _ in self.runs]}
@@ -108,6 +110,52 @@ class Sweep(unittest.TestCase):
                                             6: "green", 7: "conflict", 8: "pending", 9: "draft-active"})
         self.assertEqual(rep["pull_requests"][0]["failed"], ["test"])
         self.assertEqual([a["do"] for a in acts], ["rerun", "restart-checks", "fix", "rebase", "land", "resume"])
+
+    def duplicates(self, live, dead_conclusion="cancelled", mergeable="blocked"):
+        """HPH #11643 as swept on 2026-12-23: run 900 was cancelled when run 901 (same head) was re-run. 901 kept
+        `static-b` from its first attempt and has not created `test-legs` or `gates` yet."""
+        fake = FakeGitHub(
+            pulls=[pr(1, "a")],
+            checks={"a": [run(11, "tests", conclusion="cancelled", started="2026-11-15T20:40:46Z"),
+                          run(12, "static-b", conclusion="cancelled", started="2026-11-15T20:40:46Z"),
+                          run(13, "test-legs", conclusion="cancelled", started="2026-11-15T20:41:15Z"),
+                          run(14, "gates", conclusion="failure", started="2026-11-15T20:41:29Z"),
+                          run(21, "tests", status="in_progress", conclusion=None, started="2026-11-15T20:41:52Z"),
+                          run(22, "static-b", started="2026-11-15T20:17:40Z")]},
+            jobs={n: dict(job(n, "r", "failure", step="Every gate green") if n == 14 else job(n, "r", "cancelled"),
+                          run_id=900, run_attempt=2) for n in (11, 12, 13, 14)},
+            mergeable={1: mergeable})
+        same = {"workflow_id": 7, "event": "pull_request", "head_branch": "feature/1"}
+        fake.head_runs = [dict(same, id=900, status="completed", conclusion=dead_conclusion,
+                               run_started_at="2026-11-15T20:40:12Z"), dict(same, **live)]
+        return fake
+
+    def test_a_cancelled_duplicate_of_a_live_run_is_not_re_run(self):
+        live = {"id": 901, "status": "in_progress", "conclusion": None, "run_started_at": "2026-11-15T20:41:12Z"}
+        fake = self.duplicates(live)
+        rep, acts = self.sweep(fake)
+        self.assertEqual(self.states(rep), {1: "pending"})
+        self.assertEqual(rep["pull_requests"][0]["infra_runs"] + rep["pull_requests"][0]["failed_runs"], [])
+        self.assertEqual(acts, [])
+        # Between two jobs the live run shows no running check: still pending, never green.
+        fake.checks["a"] = [c for c in fake.checks["a"] if c["id"] != 21]
+        self.assertEqual(self.states(self.sweep(fake)[0]), {1: "pending"})
+
+    def test_a_live_run_of_another_event_or_workflow_does_not_excuse_a_cancelled_one(self):
+        for other in ({"event": "push"}, {"workflow_id": 8}, {"head_branch": "feature/2"}):
+            live = dict({"id": 901, "status": "in_progress", "conclusion": None,
+                         "run_started_at": "2026-11-15T20:41:12Z"}, **other)
+            self.assertEqual(self.states(self.sweep(self.duplicates(live))[0]), {1: "red-infra"}, other)
+
+    def test_of_two_cancelled_duplicates_only_the_last_started_is_re_run(self):
+        for started, state in (("2026-11-15T20:41:12Z", "pending"), ("2026-11-15T20:17:29Z", "red-infra")):
+            other = {"id": 901, "status": "completed", "conclusion": "cancelled", "run_started_at": started}
+            self.assertEqual(self.states(self.sweep(self.duplicates(other))[0]), {1: state}, started)
+
+    def test_a_run_that_failed_by_itself_still_counts_beside_a_live_one(self):
+        live = {"id": 901, "status": "in_progress", "conclusion": None, "run_started_at": "2026-11-15T20:41:12Z"}
+        rep, _ = self.sweep(self.duplicates(live, dead_conclusion="failure"))
+        self.assertEqual(rep["pull_requests"][0]["failed"], ["gates"])
 
     def test_a_long_check_has_its_own_running_limit(self):
         # wyset's migrate takes about two hours when healthy: at 120 minutes it is still running, not hung

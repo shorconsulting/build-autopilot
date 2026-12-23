@@ -206,7 +206,48 @@ class Sweeper:
                         j = self.job(repo, entry["job"])
                         entry.update(run_id=j.get("run_id"), attempt=j.get("run_attempt"))
                     out["failed"].append(entry)
+        if classify and (out["infra"] or out["failed"]):
+            self.drop_replaced_runs(repo, sha, out)
         return out
+
+    def drop_replaced_runs(self, repo, sha, out):
+        """Leave out the red checks of a cancelled run when another run of the same workflow, event and branch on the
+        same head is going, or started after it: that run decides.
+
+        Matching checks by name is not enough. A live re-run keeps the jobs that passed before (they started before
+        the cancel) and has not created its last jobs yet, so the cancelled run looked like the only word on them. It
+        was re-run, which cancelled the live run through the concurrency group, over and over (HPH #11643 and #11659,
+        2026-12-23). Of two cancelled duplicates only the one started last is kept, so one is re-run, not both.
+        A run that failed by itself is never left out: only a cancelled one."""
+        try:
+            runs = (api("repos/%s/actions/runs?head_sha=%s&per_page=100" % (repo, sha)) or {}).get("workflow_runs", [])
+        except GhError:
+            return
+        by_id = {r.get("id"): r for r in runs}
+
+        def started(r):
+            return (r.get("run_started_at") or r.get("created_at") or "", r.get("id") or 0)
+
+        def replaced_by(run_id):
+            run = by_id.get(run_id)
+            if not run or run.get("status") != "completed" or run.get("conclusion") != "cancelled":
+                return None
+            same = [r for r in runs if r.get("id") != run_id
+                    and all(r.get(k) == run.get(k) for k in ("workflow_id", "event", "head_branch"))]
+            live = [r for r in same if r.get("status") != "completed"]
+            return (live or [r for r in same if started(r) > started(run)] or [None])[0]
+        waiting = set()
+        for kind in ("infra", "failed"):
+            keep = []
+            for entry in out[kind]:
+                other = replaced_by(entry.get("run_id"))
+                if not other:
+                    keep.append(entry)
+                elif other.get("status") != "completed":
+                    waiting.add(other["id"])
+            out[kind] = keep
+        # The live run may have no check of its own running this second; the PR is still not green yet.
+        out["pending"] += len(waiting)
 
     def hold_labels(self):
         return set(self.rules.get("repair", {}).get("labels", {}).get("hold") or ())
