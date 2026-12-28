@@ -44,6 +44,15 @@ class Candidates(unittest.TestCase):
         self.assertEqual(picks(rep), [("escalate", 1)])
         self.assertEqual(picks(rep, {"o/r#1": {"escalated": True}}), [])
 
+    def test_a_green_workflow_permission_pr_is_not_escalated_again(self):
+        for state in ("green", "pending", "held", "red"):
+            rep = report(p(1, state, "workflow-permission"))
+            st = {"o/r#1": {"escalated": True}}
+            self.assertEqual([picks(rep, st) for _ in range(3)], [[], [], []], state)
+            self.assertEqual(st, {"o/r#1": {"escalated": True}}, state)
+            labelled = report(p(1, state, "workflow-permission", labels=["needs-human"]))
+            self.assertEqual(picks(labelled), [], state)  # no state here: another machine escalated it
+
     def test_same_head_waits_and_round_cap_escalates(self):
         rep = report(p(1, "red", "code"))
         recent = {"o/r#1": {"head": "h", "rounds": 1, "last_at": "2026-12-17T01:00:00Z"}}
@@ -129,6 +138,14 @@ class Main(unittest.TestCase):
         gh = [c for c in calls if c[0] == "gh"]
         self.assertEqual([c[4] for c in gh], ["repos/o/r/issues/1/labels", "repos/o/r/issues/1/comments"])
         self.assertIn("Workflows", gh[1][-1])
+        self.assertTrue(st["o/r#1"]["escalated"])
+
+    def test_a_green_workflow_permission_pr_gets_one_comment_over_many_passes(self):
+        comments = []
+        for _ in range(4):
+            calls, _, st = self.run_main(report(p(1, "green", "workflow-permission")), "")
+            comments += [c for c in calls if c[0] == "gh" and c[4].endswith("/comments")]
+        self.assertEqual(len(comments), 1)
         self.assertTrue(st["o/r#1"]["escalated"])
 
 

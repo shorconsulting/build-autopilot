@@ -146,17 +146,18 @@ def candidates(report, rules, state, now):
             st = state.get(key) or {}
             cause = pr.get("cause")
             stuck = pr.get("state") in CANDIDATE_STATES and cause != "main-shared"
+            if cause == "workflow-permission":
+                # Green or red, only a person can land it, so passing checks don't mean it got through: keep the
+                # state. The label counts too, in case another machine escalated it or this one lost its state.
+                if not st.get("escalated") and escalate_label not in (pr.get("labels") or []):
+                    out.append(("escalate", repo, pr))
+                continue
             if st and pr.get("state") in ("green", "pending", "held"):
                 state.pop(key, None)  # it got through: a later red starts with fresh rounds
                 continue
-            if st.get("escalated") and escalate_label not in (pr.get("labels") or []) and \
-                    cause != "workflow-permission":
+            if st.get("escalated") and escalate_label not in (pr.get("labels") or []):
                 state.pop(key, None)  # a person took the label off: they want the rounds to try again
                 st = {}
-            if cause == "workflow-permission":
-                if not st.get("escalated"):
-                    out.append(("escalate", repo, pr))
-                continue
             if not stuck:
                 continue
             if never & set(pr.get("labels") or []):
