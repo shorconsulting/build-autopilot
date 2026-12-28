@@ -19,6 +19,9 @@ repairs only:
   unrequest       a PR with the review-request label (`needs-review`) that already has a review on its current
                   head: the label comes off, so the next push does not buy another paid review.
 
+Right before a re-run, the PR's head is read again: a sweep takes minutes, and re-running the run of a head the PR has
+since left would cancel the CI of its current head (one concurrency group per PR). Such a run is left alone.
+
 A check stalled while QUEUED is left alone: it is waiting for a runner, and cancelling it only sends it to the back
 of the queue. Capacity (`steward.py capacity`) deals with queues. A PR labelled parked / do-not-merge / hold is
 skipped for re-runs. Red code, conflicts and the rest go to repair rounds (repair_loop.py): they need judgement.
@@ -31,6 +34,7 @@ Every action is printed as one line, so the timer's journal is the record.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -197,6 +201,28 @@ def plan(report, max_attempts=3, max_actions=20, hold=frozenset()):
     return out[:max_actions]
 
 
+def _gh_value(path, jq):
+    r = subprocess.run(["gh", "api", path, "--jq", jq], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def superseded(argv, why, read=_gh_value):
+    """Why this re-run must not happen, or None. The run's head must still be the open PR's head; when either can't be
+    read the re-run waits for the next pass, because a wrong one cancels the PR's live CI."""
+    m = re.match(r"repos/([^/]+/[^/]+)/actions/runs/(\d+)/", argv[-1])
+    n = re.match(r"\S+#(\d+)", why)
+    if not m or not n:
+        return "can't tell which pull request it belongs to"
+    repo, rid = m.groups()
+    run_sha = read("repos/%s/actions/runs/%s" % (repo, rid), ".head_sha")
+    pr_sha = read("repos/%s/pulls/%s" % (repo, n.group(1)), 'select(.state == "open") | .head.sha')
+    if not run_sha or not pr_sha:
+        return "the run's or the open pull request's head can't be read"
+    if run_sha != pr_sha:
+        return "run is for %s, the pull request is at %s now" % (run_sha[:8], pr_sha[:8])
+    return None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("report", nargs="+", help="one or more sweep reports")
@@ -227,6 +253,10 @@ def main(argv=None):
         for kind, argv_, why in acts:
             if a.dry_run:
                 print("would %s: %s" % (kind, why))
+                continue
+            stale = superseded(argv_, why) if kind in ("rerun", "retest") else None
+            if stale:
+                print("leave: %s: %s" % (why, stale))
                 continue
             r = subprocess.run(argv_, capture_output=True, text=True)
             if r.returncode == 0:
